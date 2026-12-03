@@ -2495,6 +2495,78 @@ void test_qwen4_chat(const std::string& dir) {
   check(!admits(tok.encode("<tool_call>" + body + "</tool_call>", &client)), "never the tags spelled out in text");
 }
 
+void test_official_moe(const std::string& dir, const std::string& backend, bool fused) {
+  const std::string path = dir + "/qwen4exp_official_moe.gguf";
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 24; ++i) prompt.push_back((i * 37 + 11) % 250);
+  struct Trace {
+    std::vector<int32_t> tokens;
+    std::vector<std::vector<int32_t>> drafts;
+    std::vector<int32_t> accepted;
+    bool operator==(const Trace&) const = default;
+  };
+  for (const bool sampled : {false, true}) {
+    auto run = [&](bool draft, bool graphs, bool adapt) {
+      auto options = base_opts(backend, fused);
+      options.drafter = draft ? "mtp" : "none";
+      options.width = draft ? 3 : 0;
+      options.kv_method = "exact";
+      options.lookup = options.adaptive = false;
+      options.lookup_given = options.adaptive_given = true;
+      if (backend == "cuda") {
+        options.gpu_experts = 128;
+        options.backend_options += ",expert_path=cpu,expert_profile=0,qsa_host=0";
+        if (!adapt) options.backend_options += ",expert_adapt=0";
+        if (!graphs) options.backend_options += ",graphs=0";
+      }
+      Engine engine;
+      load_or_throw(engine, path, options, "official Qwen4 MoE");
+      Session session(&engine);
+      std::string error;
+      require(session.init(&error), error);
+      const auto* api = engine.api();
+      flyx_gen_params gen{};
+      gen.temperature = sampled ? .8f : 0.f;
+      gen.top_p = 1.f;
+      gen.seed = 4242;
+      flyx_round_result result{};
+      require(api->prefill(engine.prefill_plan(), session.seq(), prompt.data(), int(prompt.size()), &gen) == 0,
+              api->last_error());
+      require(api->read(session.seq(), &result) == 0 && result.n_tokens == 1, "read the MoE prompt anchor");
+      Trace trace;
+      trace.tokens.push_back(result.tokens[0]);
+      for (int i = 0, rounds = draft ? 6 : 24; i < rounds; ++i) {
+        require(api->launch(engine.round_plan(0), session.seq(), &gen) == 0, api->last_error());
+        require(api->read(session.seq(), &result) == 0, api->last_error());
+        require(!draft || result.n_drafts == 3, "the MoE MTP executed three draft steps");
+        trace.tokens.insert(trace.tokens.end(), result.tokens, result.tokens + result.n_tokens);
+        if (draft) {
+          trace.drafts.emplace_back(result.drafts, result.drafts + result.n_drafts);
+          trace.accepted.push_back(result.n_accepted);
+        }
+      }
+      if (backend == "cuda" && draft && graphs) {
+        flyx_graph_stats stats{};
+        require(api->graph_stats && api->graph_stats(session.seq(), &stats) == 0, "read SplitRound statistics");
+        check(stats.captured > 0 && stats.from_graph == 6 && stats.without_graph == 0,
+              "CPU cold experts in the Qwen4 MTP draft capture and replay split graphs");
+      }
+      return trace;
+    };
+    const auto plain = run(false, false, false).tokens;
+    for (bool adapt : {false, true}) {
+      if (adapt && backend != "cuda") continue;
+      const auto eager = run(true, false, adapt);
+      check(plain.size() >= eager.tokens.size() && std::equal(eager.tokens.begin(), eager.tokens.end(), plain.begin()),
+            "official Qwen4 MoE MTP reproduces plain decoding");
+      if (backend == "cuda")
+        check(run(true, true, adapt) == eager,
+              adapt ? "MTP split graphs with adaptation reproduce eager drafts, acceptance and output"
+                    : "MTP split graphs without adaptation reproduce eager drafts, acceptance and output");
+    }
+  }
+}
+
 void test_default_expert_prior(const std::string& dir) {
   // Model-owned Qwen3.8-Flash-Next routing prior table (ABI 66 flyx_moe_block::expert_prior).
   constexpr uint64_t known_router_first = 0x03ce13aa144af275ull;
@@ -2568,6 +2640,7 @@ int main(int argc, char** argv) {
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);
+    test_official_moe(dir, backend, fused);
     if (backend == "cpu_ref") test_qwen4_chat(dir);
     test_drafters(dir, backend, fused);
     test_vision(dir, backend, fused);
