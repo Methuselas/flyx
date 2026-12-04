@@ -587,6 +587,25 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
               "dspark_gguf ring-excl (" + mtp_name + ") sampled == plain (Gate 4)");
       }
+      // EAGLE-4 and the DSpark GGUF both given: each keeps a sequence's one hidden ring, so a load drafts with the one
+      // the caller names, and without a name (auto, all) it says to name one instead of asking for two rings.
+      for (const std::string& mode : {"", "all", "eagle4", "dspark"}) {
+        auto opt = base_opts(backend, fused);
+        opt.drafter = mode;
+        opt.drafter_files = {dir + "/qwen4exp_eagle4_hf", dir + "/qwen4exp_dspark.gguf"};
+        Engine eng;
+        std::string err;
+        const bool loaded = eng.load(model_path, opt, &err);
+        const std::string what = "EAGLE-4 beside the DSpark GGUF, drafter '" + mode + "'";
+        if (mode.empty() || mode == "all") {
+          check(!loaded && err.find("name one drafter") != std::string::npos, what + ": refused, naming both: " + err);
+          continue;
+        }
+        check(loaded && eng.model().drafters() == 1 && std::string(eng.drafter()) == mode,
+              what + ": loads and drafts with it (" + err + ")");
+        if (loaded)
+          check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy, what + ": greedy == plain");
+      }
 
       // H1 + M2(a): direct HC-MTP draft-level checks (width prefix consistency, segmented adaptive vs unsegmented on
       // CUDA, and CUDA vs cpu_ref draft parity).
@@ -1499,6 +1518,25 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       check(mtp.model().drafters() == 1, tag + ": the file's MTP layer drafts");
       check(fresh_generate(mtp, make_text_req(prompt, 12, false)) == want_greedy, tag + ": MTP greedy == plain");
       check(fresh_generate(mtp, make_text_req(prompt, 12, true)) == want_sampled, tag + ": MTP sampled == plain");
+    }
+    if (std::string_view(z.stem) == "qwen4_plain") {
+      // Its MTP layer in a file of its own beside its trunk, with an embedding and an output head of its own: a head
+      // with no norm (models/qwen4exp), whose rows the MTP layer reads as they are, as the reference reads them.
+      Engine trunk, own;
+      load_or_throw(trunk, stem + "-no-mtp.gguf", base_opts(backend, fused), tag + " trunk");
+      auto own_opt = base_opts(backend, fused);
+      own_opt.drafter = "mtp";
+      own_opt.drafter_files = {dir + "/mtp-qwen4_plain-own-head.gguf"};
+      load_or_throw(own, stem + "-no-mtp.gguf", own_opt, tag + " + an MTP file with its own head");
+      const flyx_model_desc& od = own.model().desc();
+      bool normless = false;
+      for (int i = 0; i < od.n_blocks; ++i)
+        if (od.blocks[i].kind == FLYX_BLOCK_MTP) normless = od.blocks[od.blocks[i].mtp.head].head.norm.w < 0;
+      check(own.model().drafters() == 1 && normless, tag + ": the MTP file's own head, without a norm, drafts");
+      for (const bool sampled : {false, true})
+        check(fresh_generate(own, make_text_req(prompt, 12, sampled)) ==
+                  fresh_generate(trunk, make_text_req(prompt, 12, sampled)),
+              tag + ": an MTP file with its own head, " + (sampled ? "sampled" : "greedy") + " == plain (Gate 4)");
     }
   }
   if (backend == "cpu_ref") {
