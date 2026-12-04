@@ -62,6 +62,7 @@ const flyx_backend_api* g_backend = nullptr;
 std::string g_err;
 uint64_t g_total_vram = 0;
 uint64_t g_free_vram = 0;
+uint64_t g_probe_free_vram = 0;  // nonzero: the device's probe reports this (another program's memory, freed by the open)
 uint64_t g_reserve_floor = 0;
 uint64_t g_target_bytes = 8ull << 30;
 uint64_t g_dflash_bytes = 3800ull << 20;
@@ -73,6 +74,7 @@ bool g_oom_any_drafter = false;
 bool g_oom_always = false;
 bool g_oom_eagle4 = false;
 bool g_refuse_dflash = false;  // a model with DFlash2 refused (not for memory: a drafter the backend does not run)
+bool g_refuse_mtp = false;     // ... with MTP
 int g_oom_mtp_past = 0;        // past this many opens, a model with MTP refused for memory (0: never)
 int g_shrink_at_close = 0;     // at this close, free VRAM g_shrink_bytes less (another process took it; 0: never)
 uint64_t g_shrink_bytes = 0;
@@ -346,7 +348,7 @@ int hook_probe(flyx_device_info* out) {
   const int rc = g_backend->probe(out);
   if (rc != 0) return rc;
   out->mem_total = g_total_vram;
-  out->mem_free = g_free_vram;
+  out->mem_free = g_probe_free_vram ? g_probe_free_vram : g_free_vram;
   out->reserve_floor = g_reserve_floor;
   if (g_max_prefill_rows > 0) out->max_prefill_rows = g_max_prefill_rows;
   return 0;
@@ -541,6 +543,10 @@ int hook_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_b
   g_opened_mtp = has_mtp;
   if (g_refuse_dflash && has_df) {
     g_err = "the backend does not run DFlash2 here";
+    return -1;
+  }
+  if (g_refuse_mtp && has_mtp) {
+    g_err = "the backend does not run MTP here";
     return -1;
   }
   if (g_oom_mtp_past && has_mtp && g_open_calls > g_oom_mtp_past) {
@@ -1106,6 +1112,7 @@ void reset_hooks() {
   g_seq_new_calls = 0;
   g_total_vram = 0;
   g_free_vram = 0;
+  g_probe_free_vram = 0;
   g_reserve_floor = 0;
   g_target_bytes = 8ull << 30;
   g_dflash_bytes = 3800ull << 20;
@@ -1115,7 +1122,7 @@ void reset_hooks() {
   g_oom_any_dflash = false;
   g_oom_any_drafter = false;
   g_oom_always = g_oom_eagle4 = false;
-  g_refuse_dflash = false;
+  g_refuse_dflash = g_refuse_mtp = false;
   g_oom_mtp_past = g_shrink_at_close = g_closes = g_exact_path_opens = 0;
   g_shrink_bytes = 0;
   g_auto_switch = -1;
@@ -2620,6 +2627,209 @@ void qsa_default_mtp(const std::string& model) {
     g_extra_fn = nullptr;
     g_refused_experts.clear();
   }
+}
+
+// The drafter-free load a default MTP load of a QSA MoE model runs first (plain decoding's QSA K/V store and expert
+// arithmetic) is kept between loads (plain-probe-*.txt beside the pass-compute records): a second load of the same
+// files, build and options at free memory within the record's bounds takes it and opens once, with plain decoding's
+// tokens; free memory outside them, a damaged record, or a disabled cache load the target alone first again, and a
+// drafted load that fails leaves no record.
+void qsa_probe_cache(const std::string& model) {
+  const std::string dir = (std::filesystem::temp_directory_path() / "flyx-plain-probe-test").string();
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
+  auto setup = [] {
+    auto eo = pass_width_setup(4096);
+    g_model_experts = 8;
+    g_expert_bytes = 256ull << 20;
+    g_mtp_bytes = 160ull << 20;
+    g_qsa_host_row = 4096;
+    g_kv_row_bytes = 512ull << 10;
+    g_max_prefill_rows = 1024;
+    eo.kv = FLYX_KV_16;
+    eo.kv_gpu = 1024;
+    eo.joint_fit = eo.plan_switch = "off";
+    eo.backend_options = "expert_path=mapped,qsa_stage=0";
+    g_free_vram = plan::device_reserve(g_total_vram, os::gpu_memory_paged()) + g_target_bytes + 6 * g_expert_bytes +
+                  g_session_bytes + 256 * g_ws_per_row + (128ull << 20);
+    return eo;
+  };
+  auto records = [&] {
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      n += e.path().filename().string().rfind("plain-probe-", 0) == 0;
+    return n;
+  };
+  auto plain_tokens = [&](EngineOptions eo, int sessions = 1) {
+    std::string err;
+    Engine plain;
+    return plain.load(model, eo, &err, sessions) ? tokens(plain) : std::vector<int32_t>{};
+  };
+  // The one record: its file and text, plain decoding's QSA store in it, and its free GPU memory bounds.
+  struct Kept {
+    bool ok = false, rounded = false;
+    std::filesystem::path file;
+    std::string text;
+    uint64_t lo = 0, hi = 0;
+  };
+  auto kept = [&] {
+    Kept k;
+    int n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      if (e.path().filename().string().rfind("plain-probe-", 0) == 0) k.file = e.path(), ++n;
+    if (n != 1) return k;
+    std::ifstream f(k.file, std::ios::binary);
+    k.text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    const size_t eol = k.text.find('\n');
+    if (eol == std::string::npos) return k;
+    std::istringstream line(k.text.substr(eol + 1));
+    int rounded = -1, experts = 0, cpu = 0;
+    unsigned long long lo = 0, hi = 0;
+    k.ok = bool(line >> rounded >> experts >> cpu >> lo >> hi) && (rounded == 0 || rounded == 1);
+    k.rounded = rounded == 1, k.lo = lo, k.hi = hi;
+    return k;
+  };
+  auto put = [&](const Kept& k) {
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec))
+      if (e.path().filename().string().rfind("plain-probe-", 0) == 0) std::filesystem::remove(e.path(), ec);
+    std::ofstream(k.file, std::ios::binary) << k.text;
+  };
+  // A default MTP load: its opens, its drafter and its tokens.
+  struct Drafted {
+    bool loaded = false;
+    int opens = 0;
+    std::string drafter;
+    std::vector<int32_t> out;
+    std::string err;
+  };
+  auto drafted = [&](EngineOptions eo, int sessions = 1) {
+    eo.drafter = "";
+    eo.speculative = eo.lookup = true;
+    Drafted d;
+    g_open_calls = 0;
+    Engine e;
+    d.loaded = e.load(model, eo, &d.err, sessions);
+    d.opens = g_open_calls;
+    if (d.loaded) d.drafter = e.drafter(), d.out = tokens(e);
+    return d;
+  };
+  auto what = [](const char* step, const Drafted& d) {
+    return std::string("plain probe record (") + step + "): " + std::to_string(d.opens) + " opens, drafter " +
+           d.drafter + ": " + d.err;
+  };
+  set_profile_dir(dir);
+  auto eo = setup();
+  const auto want = plain_tokens(eo);
+  check(want.size() == 12, "plain probe record: plain decoding's tokens");
+  const Drafted first = drafted(setup());
+  check(first.loaded && first.drafter == "mtp" && first.out == want && records() == 1 && first.opens >= 2,
+        what("first load: the target alone, then MTP, one record", first));
+  const Drafted second = drafted(setup());
+  check(second.loaded && second.drafter == "mtp" && second.out == want && second.opens < first.opens &&
+            records() == 1,
+        what("second load: the record, one load fewer", second));
+  // A damaged record is not read: the target loads alone again and the record is written anew.
+  for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+    std::ofstream f(e.path(), std::ios::trunc);
+    f << "flyx plain probe 1|another key\n0 6 0 1 1 1 1\n";
+  }
+  const Drafted damaged = drafted(setup());
+  const Drafted after = drafted(setup());
+  check(damaged.loaded && damaged.out == want && damaged.opens == first.opens && after.loaded &&
+            after.out == want && after.opens == second.opens,
+        what("a damaged record", damaged) + "; then " + what("rewritten", after));
+  // The record's free GPU memory bounds, at each edge and just past it, for plain decoding reading every QSA position
+  // exactly and rounding the ones it keeps in host memory, with one session and four: from what plain decoding's
+  // placement left unused beside every session it plans below the record's free memory, up (exact) or up to the
+  // record's free memory (rounded).  At every point the drafted load gives the tokens of a drafter-free load there; it
+  // takes the record (left as it was) within the bounds and loads the target alone first past them (a new record).
+  for (const bool exact : {true, false}) {
+    for (const int sessions : {1, 4}) {
+      std::filesystem::remove_all(dir, ec);
+      setup();
+      const uint64_t base = g_free_vram;
+      // A session's positions on the GPU take 32 KiB each (all 4096 fit beside the experts: exact) or 1 MiB each (4 GiB
+      // for all of them, past what is free: the rest in host memory, rounded; g_strata: seq_size prices the GPU's part).
+      auto at = [&](uint64_t free) {
+        auto o = setup();
+        o.kv_gpu = -1;
+        g_session_bytes = 0;
+        g_seq_per_ctx_bytes = exact ? (32ull << 10) : (1ull << 20);
+        g_strata = !exact;
+        g_free_vram = free;
+        return o;
+      };
+      const std::string where =
+          std::string(exact ? "exact" : "rounded") + ", " + std::to_string(sessions) + " session(s)";
+      const Drafted made = drafted(at(base), sessions);
+      const Kept rec = kept();
+      check(made.loaded && made.drafter == "mtp" && made.out == plain_tokens(at(base), sessions) && rec.ok &&
+                rec.rounded == !exact && rec.lo <= base && rec.hi == (exact ? UINT64_MAX : base),
+            what(("bounds made, " + where).c_str(), made) + " [" + std::to_string(rec.lo) + ", " +
+                std::to_string(rec.hi) + "] at " + std::to_string(base));
+      std::vector<std::pair<uint64_t, bool>> points = {{rec.lo, true}, {base, true}};
+      if (rec.lo > 0) points.emplace_back(rec.lo - 1, false);
+      if (exact) points.emplace_back(base + 2 * g_expert_bytes, true);
+      else points.emplace_back(base + 1, false);
+      for (const auto& [free, within] : points) {
+        put(rec);
+        const auto want_there = plain_tokens(at(free), sessions);
+        const Drafted d = drafted(at(free), sessions);
+        const Kept after = kept();
+        const std::string step = where + ", " + std::to_string(free) + " free (" +
+                                 (free >= base ? "+" + std::to_string(free - base)
+                                               : "-" + std::to_string(base - free)) +
+                                 ", " + (within ? "within" : "past") + " the bounds)";
+        check(d.loaded && want_there.size() == 12 && d.out == want_there &&
+                  (after.text == rec.text) == within && after.ok,
+              what(step.c_str(), d));
+      }
+    }
+  }
+  // A probe that another program's memory left stale (freed before the opens): the record's bounds follow the free
+  // memory the placement was made at, which the opens report, not the probe.
+  {
+    std::filesystem::remove_all(dir, ec);
+    setup();
+    const uint64_t base = g_free_vram;
+    const Drafted fresh = drafted(setup());
+    const Kept at_open = kept();
+    std::filesystem::remove_all(dir, ec);
+    auto stale = [&] {
+      auto o = setup();
+      g_probe_free_vram = base - 2 * g_expert_bytes;
+      return o;
+    };
+    const Drafted probed = drafted(stale());
+    const Kept rec = kept();
+    g_probe_free_vram = 0;
+    check(fresh.loaded && at_open.ok && probed.loaded && probed.out == want && rec.ok && rec.lo == at_open.lo &&
+              rec.hi == at_open.hi,
+          what("a stale probe", probed) + " [" + std::to_string(rec.lo) + ", " + std::to_string(rec.hi) +
+              "], at the open's free memory [" + std::to_string(at_open.lo) + ", " + std::to_string(at_open.hi) + "]");
+  }
+  // A drafted load that fails for a reason of its own (the backend refuses MTP) leaves no record: the next load loads
+  // the target alone first and fails as the first did, no open more.
+  {
+    std::filesystem::remove_all(dir, ec);
+    auto refusing = [&] {
+      auto o = setup();
+      g_refuse_mtp = true;
+      return o;
+    };
+    const Drafted refused = drafted(refusing());
+    const int left = records();
+    const Drafted again = drafted(refusing());
+    g_refuse_mtp = false;
+    check(!refused.loaded && left == 0 && !again.loaded && again.opens == refused.opens && records() == 0,
+          what("a drafted load the backend refuses", refused) + "; then " + what("again", again));
+  }
+  // The cache off (FLYX_STRATA_PROFILE_DIR=off): no record is read or written.
+  set_profile_dir("off");
+  const Drafted off = drafted(setup());
+  check(off.loaded && off.out == want && off.opens == first.opens,
+        what("records off", off));
+  std::filesystem::remove_all(dir, ec);
 }
 
 void request_plans_recovery(const std::string& model, flyx_backend_api* delegated);
@@ -7240,6 +7450,7 @@ int main(int argc, char** argv) {
     qsa_placement(model, delegated);
     qsa_drafter_arithmetic(model, delegated);
     qsa_default_mtp(model);
+    qsa_probe_cache(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
   return run_main_elastic_tests(argv[0], model, probe_eo, delegated);

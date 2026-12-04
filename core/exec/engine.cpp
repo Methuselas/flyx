@@ -404,6 +404,102 @@ void write_pass_compute(const std::string& dir, const std::string& key, const pl
   interfaces::write_file_atomic(os::to_path(pass_compute_path(dir, key)), body);
 }
 
+// The drafter-free load's answer (Engine::PlainLoad), kept between loads beside the pass-compute records: what a
+// drafted or lookup load of a QSA MoE model needs of plain decoding's own load (its QSA K/V store, its experts'
+// arithmetic), and the free GPU and host memory a later load takes it at.  Below the free memory it was measured at,
+// as far as what its placement left unused beside the sessions it planned: that placement still fits, the same
+// answer.  Above it, GPU memory only where plain decoding read every QSA position exactly (more room keeps them on the
+// GPU; where it rounded the ones it kept in host memory, more room could hold them); host memory not at all.
+struct PlainProbeRecord {
+  bool rounded_qsa = false;
+  int experts = -1;  // -1: the load reported no expert arithmetic
+  bool cpu_arithmetic = false;
+  uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0;
+  bool holds(uint64_t vram_now, uint64_t ram_now) const {
+    return vram_lo <= vram_now && vram_now <= vram_hi && ram_lo <= ram_now && ram_now <= ram_hi;
+  }
+};
+
+std::string plain_probe_path(const std::string& dir, const std::string& key) {
+  uint64_t h = 1469598103934665603ull;  // FNV-1a
+  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  char name[48];
+  std::snprintf(name, sizeof(name), "/plain-probe-%016llx.txt", static_cast<unsigned long long>(h));
+  return dir + name;
+}
+
+std::optional<PlainProbeRecord> read_plain_probe(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return std::nullopt;
+  const auto text = interfaces::read_small_file(os::to_path(plain_probe_path(dir, key)), kMaxCacheFileBytes);
+  if (!text) return std::nullopt;
+  std::istringstream in(*text);
+  std::string stored, line;
+  if (!std::getline(in, stored)) return std::nullopt;
+  if (!stored.empty() && stored.back() == '\r') stored.pop_back();
+  if (stored != key || !std::getline(in, line)) return std::nullopt;
+  std::istringstream ls(line);
+  PlainProbeRecord r;
+  int rounded = 0, cpu = 0;
+  std::string extra;
+  if (!(ls >> rounded >> r.experts >> cpu >> r.vram_lo >> r.vram_hi >> r.ram_lo >> r.ram_hi) || (ls >> extra) ||
+      (rounded != 0 && rounded != 1) || (cpu != 0 && cpu != 1) || r.experts < -1 || r.vram_lo > r.vram_hi ||
+      r.ram_lo > r.ram_hi)
+    return std::nullopt;
+  r.rounded_qsa = rounded == 1;
+  r.cpu_arithmetic = cpu == 1;
+  return r;
+}
+
+std::string plain_probe_text(const std::string& key, const PlainProbeRecord& r) {
+  char line[160];
+  std::snprintf(line, sizeof(line), "%d %d %d %llu %llu %llu %llu\n", r.rounded_qsa ? 1 : 0, r.experts,
+                r.cpu_arithmetic ? 1 : 0, static_cast<unsigned long long>(r.vram_lo),
+                static_cast<unsigned long long>(r.vram_hi), static_cast<unsigned long long>(r.ram_lo),
+                static_cast<unsigned long long>(r.ram_hi));
+  return key + "\n" + line;
+}
+
+void write_plain_probe(const std::string& dir, const std::string& key, const std::string& text) {
+  if (dir.empty() || key.empty() || text.empty()) return;
+  interfaces::write_file_atomic(os::to_path(plain_probe_path(dir, key)), text);
+}
+
+void forget_plain_probe(const std::string& dir, const std::string& key) {
+  if (dir.empty() || key.empty()) return;
+  std::error_code ec;
+  std::filesystem::remove(os::to_path(plain_probe_path(dir, key)), ec);
+}
+
+// Every load option a drafter-free load reads (the environment's applied), for the key of its kept answer: a change of
+// any of them is another load.  The drafter's own fields are the caller's (a drafter-free load clears them).
+std::string load_options_key(EngineOptions o) {
+  apply_environment(&o);
+  std::ostringstream k;
+  auto list = [&](const std::vector<std::string>& v) {
+    for (const std::string& s : v) k << sanitize_key_field(s) << ";";
+  };
+  k << "ctx " << o.max_ctx << " " << o.ctx_given << " " << o.ctx_max << "|backend " << sanitize_key_field(o.backend)
+    << " " << sanitize_key_field(o.backend_dir) << "|drafter " << o.speculative << " " << sanitize_key_field(o.drafter)
+    << " ";
+  list(o.drafter_files);
+  k << "|new " << o.max_new_tokens << "|shards ";
+  list(o.shards);
+  k << "|lora " << sanitize_key_field(o.lora_file) << "|mmproj " << sanitize_key_field(o.mmproj_file) << "|quality "
+    << o.prefer_quality << "|vision " << o.vision << " " << sanitize_key_field(o.vision_device) << " "
+    << sanitize_key_field(o.vision_quant) << " " << o.vision_max_tokens << "|ple " << o.ple_placement << " "
+    << o.ple_hot_bytes << "|prefill " << o.prefill_chunk << "|kv " << o.kv << " " << o.kv_gpu << " " << o.kv_ram << " "
+    << sanitize_key_field(o.kv_method) << " " << o.kv_copy_gpu << "|reserve " << o.host_reserved << " "
+    << o.vram_reserve << " " << o.ram_reserve << "|split " << o.gpu_experts << " " << o.gpu_layers << "|joint "
+    << sanitize_key_field(o.joint_fit) << "|plans " << sanitize_key_field(o.plan_switch) << " " << o.plan_shadow << " "
+    << o.plan_live << " " << sanitize_key_field(o.plan_calibration) << "|width " << o.width << " cycle";
+  for (const size_t c : o.cycle) k << " " << c;
+  k << "|options " << sanitize_key_field(o.backend_options) << "|act " << sanitize_key_field(o.activations)
+    << "|chat " << sanitize_key_field(o.chat_template) << " " << o.chat_native << "|rounds " << o.lookup << " "
+    << o.draft_trees << " " << o.adaptive << " " << o.learn_costs << "|elastic " << o.elastic_load << " "
+    << o.wide_prefill_cpu;
+  return k.str();
+}
+
 // What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
 // visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
 // (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position, of them the QSA
@@ -577,17 +673,20 @@ bool Engine::load_backend(std::string* err) {
   flyx_device_info info{};
   std::string path;
   if (!open_backend(opt_, &lib_, &api_, &info, err, &path)) return false;  // lib_ stays loaded for the engine's lifetime
-  // The build a measured figure was taken with (the session-room cache's key): the library's file by path, size and
-  // modification time, as files_id_ names the model's files.
-  backend_build_ = "built in";
-  if (!path.empty()) {
+  // The build a measured figure was taken with (the measuring caches' keys): the library's file by path, size and
+  // modification time, as files_id_ names the model's files.  A backend linked into the core (the standalone
+  // executable) is the core's own file: one build of it is not the next.
+  auto file_build = [](const std::string& file) {
+    if (file.empty()) return std::string("?");
     std::error_code ec;
-    const auto at = os::to_path(path);
+    const auto at = os::to_path(file);
     const auto size = std::filesystem::file_size(at, ec);
     const auto time = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(at, ec);
-    backend_build_ = path + " " + (ec ? std::string("?") : std::to_string(size) + " " +
-                                                         std::to_string(time.time_since_epoch().count()));
-  }
+    return file + " " + (ec ? std::string("?") : std::to_string(size) + " " +
+                                                 std::to_string(time.time_since_epoch().count()));
+  };
+  core_build_ = file_build(os::own_module_path());
+  backend_build_ = path.empty() ? "built in " + core_build_ : file_build(path);
   if (opt_.verbose) log::info("flyx: backend %s on %s", api_->name, info.name);
   backend_name_ = api_->name;
   device_ = info;
@@ -1338,7 +1437,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
 bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                                   std::optional<ExpertArithmetic>* expert_fit) {
   PlainLoad plain_load;
-  if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, plain_load, expert_fit)) return true;
+  auto opened = [&] {
+    write_plain_probe(plain_load.cache_dir, plain_load.cache_key, plain_load.record);
+    return true;
+  };
+  if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/true, plain_load, expert_fit)) return opened();
+  if (plain_load.cached) {
+    // A load that took plain decoding's answer from an earlier load's record and failed: the record goes, and the
+    // load runs again as without it, the target alone first.
+    log::warn("flyx: the load from this machine's record of plain decoding's load failed (%s); loading the target "
+              "alone first", err ? err->c_str() : "");
+    forget_plain_probe(plain_load.cache_dir, plain_load.cache_key);
+    plain_load = PlainLoad{};
+    plain_load.no_cache = true;
+    if (load_impl(path, opt, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit)) return opened();
+  }
   if (!joint_lowered_) return false;
   // The joint fit's split did not load (a host or device short of what the session needs beside the experts it moved
   // off the GPU): the load as without the joint fit, once.
@@ -1347,6 +1460,8 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
   again.joint_fit = "off";
   again.backend_options = interfaces::backend_opt_strip(again.backend_options, "joint_fit");
   log::warn("flyx: the joint fit's split did not load (%s); loading as without it", first.c_str());
+  // No record here: it is keyed with the joint fit on, whose split did not load, and a later load taking it would
+  // fail the same way before falling back.
   return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit);
 }
 
@@ -1891,11 +2006,72 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
         target_options.drafter = "none";
         target_options.drafter_files.clear();
         target_options.speculative = target_options.lookup = false;
-        Engine target_engine;
-        if (!target_engine.load_with_expert_fit(path, target_options, err, session_limit, &plain_load.experts))
-          return false;
-        plain_load.rounded_qsa = target_engine.qsa_rounds(target_engine.kv_layout());
-        plain_load.probed = true;
+        // The answer an earlier load of the same files, device, builds and options measured here, where this load's
+        // free GPU and host memory are within the record's bounds (PlainProbeRecord).  Where the CPU does the cold
+        // experts' arithmetic, plain decoding's split is the tokens' and the target loads alone as before.
+        const std::string probe_dir = os::strata_profile_dir();
+        if (interfaces::strata_cache_enabled(probe_dir, clean_backend_opts)) {
+          plain_load.cache_dir = probe_dir;
+          plain_load.cache_key =
+              "flyx plain probe 2|files " + std::to_string(files_id_) + "|backend " +
+              sanitize_key_field(backend_name_) + "|device " + sanitize_key_field(device_.name) + " " +
+              std::to_string(device_.mem_total) + " sm " + std::to_string(device_.sm_major) + "." +
+              std::to_string(device_.sm_minor) + " sms " + std::to_string(device_.sm_count) + "|driver " +
+              sanitize_key_field(os::gpu_driver_version()) + "|abi " + std::to_string(FLYX_BACKEND_ABI_VERSION) +
+              "|build " + sanitize_key_field(backend_build_) + "|core " + sanitize_key_field(core_build_) +
+              "|ram " + std::to_string(os::host_memory().total) + "|sessions " + std::to_string(session_limit) +
+              "|load " + load_options_key(target_options) + "|opened " + sanitize_key_field(clean_backend_opts);
+        }
+        const uint64_t ram_now = os::host_memory().available;
+        std::optional<PlainProbeRecord> kept;
+        if (!plain_load.no_cache) kept = read_plain_probe(plain_load.cache_dir, plain_load.cache_key);
+        if (kept && !kept->cpu_arithmetic && kept->holds(device_.mem_free, ram_now)) {
+          plain_load.rounded_qsa = kept->rounded_qsa;
+          if (kept->experts >= 0) plain_load.experts = ExpertArithmetic{kept->experts, kept->cpu_arithmetic};
+          plain_load.probed = plain_load.cached = true;
+          if (opt_.verbose)
+            log::info("flyx: plain decoding's load from this machine's record (%s, QSA K/V %s; %s GPU memory free, "
+                      "the record's from %s%s%s; %s host memory free, the record's from %s to %s): the target is not "
+                      "loaded alone first",
+                      kept->experts >= 0 ? (std::to_string(kept->experts) + " resident experts a layer").c_str()
+                                         : "its experts",
+                      kept->rounded_qsa ? "rounded in host memory" : "exact", gb(device_.mem_free).c_str(),
+                      gb(kept->vram_lo).c_str(), kept->vram_hi == UINT64_MAX ? " up" : " to ",
+                      kept->vram_hi == UINT64_MAX ? "" : gb(kept->vram_hi).c_str(), gb(ram_now).c_str(),
+                      gb(kept->ram_lo).c_str(), gb(kept->ram_hi).c_str());
+        } else {
+          Engine target_engine;
+          if (!target_engine.load_with_expert_fit(path, target_options, err, session_limit, &plain_load.experts))
+            return false;
+          plain_load.rounded_qsa = target_engine.qsa_rounds(target_engine.kv_layout());
+          plain_load.probed = true;
+          // What plain decoding's placement left unused beside every session it plans (as many as the caller allows;
+          // where it sets none, the most a load plans): of the sessions' room, and of the host room beside what the
+          // load holds there.
+          const plan::Budget& b = target_engine.budget_;
+          const uint64_t planned =
+              session_limit > 0 ? uint64_t(session_limit) : uint64_t(std::max(kDefaultSessions, kOffloadDefaultSessions));
+          auto times = [](uint64_t n, uint64_t bytes) { return bytes && n > UINT64_MAX / bytes ? UINT64_MAX : n * bytes; };
+          auto past = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
+          const uint64_t vram_slack = past(b.sessions_room, times(planned, b.session_bytes));
+          const uint64_t host_held = target_engine.host_in_use() + times(planned, target_engine.full_session_.size.host);
+          const uint64_t ram_slack = past(target_engine.host_room(), host_held);
+          // The free GPU memory the placement was made at: the open's own report (its budget and the reserve beside
+          // it, init_device_budget), not the device's probe before it, which another program's memory freed in between
+          // leaves stale (Qwen4-35B UD-IQ4_XS: a probe at 1.6 GB, 163 experts placed at 15 GB, bounds from 1.34 GB).
+          const uint64_t vram_then = target_engine.ledger_.budget()
+                                         ? target_engine.ledger_.budget() + b.device_reserve
+                                         : target_engine.device_.mem_free;
+          PlainProbeRecord r;
+          r.rounded_qsa = plain_load.rounded_qsa;
+          r.experts = plain_load.experts ? plain_load.experts->experts : -1;
+          r.cpu_arithmetic = plain_load.experts && plain_load.experts->cpu_arithmetic;
+          r.vram_lo = past(vram_then, vram_slack);
+          r.vram_hi = r.rounded_qsa ? vram_then : UINT64_MAX;
+          r.ram_lo = past(ram_now, ram_slack);
+          r.ram_hi = ram_now > UINT64_MAX - ram_slack ? UINT64_MAX : ram_now + ram_slack;
+          plain_load.record = plain_probe_text(plain_load.cache_key, r);
+        }
       }
       if (rounds) {
         const bool rounded = plain_load.rounded_qsa;
