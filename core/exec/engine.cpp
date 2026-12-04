@@ -725,6 +725,11 @@ size_t Engine::plain_round() const {
 
 bool Engine::round_refused(int rc, std::string* err) {
   plans_.oom = rc == FLYX_ERR_OOM;
+  if (rc == FLYX_ERR_DEVICE) {  // whichever round found it: the backend's message names the first error
+    const char* why = api_->last_error ? api_->last_error() : nullptr;
+    *err = std::string("timing the rounds at load: ") + (why && *why ? why : "the GPU's context failed: restart flyx");
+    return false;
+  }
   *err = std::string("running the prompt's prefill in ") + std::to_string(prefill_chunk_) +
          "-row passes and plain decoding's round at load: " +
          (scratch_short_ ? "its sequence leaves the device " + std::to_string((scratch_short_ + (1 << 20) - 1) >> 20) +
@@ -912,6 +917,10 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                                               &calib_times_)) {
     return round_refused(rc, err);
   }
+  // A round can find the device's context failed with no status saying so here: the timings at a longer context
+  // (time_at, and their retimings) keep none, and a round whose failure keeps its stand-in passes on its own status.
+  // Nothing more runs on such a device.
+  if (std::string lost; device_failed(&lost)) return round_refused(FLYX_ERR_DEVICE, err);
   // The costs the controller chooses by from here: these timings, then what the rounds read teach (RoundCosts),
   // where they choose (one plan and no lookup: nothing timed, nothing to learn).  A drafter's wider chain costs no
   // less than its next narrower one; so does a lookup round of more drafts (given_widths ascend).
@@ -5272,7 +5281,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       if (probe == Probe::plain && drafter_model) model_ = std::move(drafter_model);
       // A drafter of the file's list the backend refuses where another loaded with the same options: its own refusal
       // (a drafter it does not run), passed over.  Before any loaded, the options may be what it refuses: the error.
-      if (!settled && !drafted.empty()) {
+      // Not where the device's context failed: no other drafter loads on it either.
+      std::string lost;
+      if (!settled && !drafted.empty() && !device_failed(&lost)) {
         const std::string passed = opt_.drafter;
         tear_down();
         if (advance()) {
