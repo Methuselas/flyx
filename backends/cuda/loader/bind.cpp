@@ -2981,7 +2981,11 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   const size_t held_pinned = open_models_pinned();
   if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
   const OffloadPlan plan = plan_offload(*desc, bo, held_pinned);
-  if (plan.direct || plan.cpu_profile.empty()) return 0;
+  // A fully resident split can still price mapped alternatives. Where the requested split fell back to the
+  // CPU, use the CPU placement's profile.
+  if (plan.direct || (bo.expert_direct && !plan.cold.pairs))
+    return mapped_profile_routes(*desc, bo, rows, out, n_out);
+  if (plan.cpu_profile.empty()) return 0;
   // The layers the placement tracks (placement_weights: some of their experts resident and some not, after
   // expert_cpu_profile's split across layers), each with the routes its profile gives every expert, its MoE visits a
   // token (a program can visit one layer's weights again) and its routes a visit: the open model's own count
