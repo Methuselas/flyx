@@ -2490,20 +2490,26 @@ void test_prompt_end_swaps(const std::filesystem::path& dir, const TinySpec& bas
   const auto path = dir / "tiny_inkling2_swaps.gguf";
   write_tiny_inkling2(path, wide, false, 2005);
   const std::string options = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4";
+  // Placement prices copies measured on the device. Give the swaps enough decode rows to pay even when
+  // other CUDA tests are running and a short reply would keep today's placement.
+  constexpr int reply_tokens = 96;
   std::vector<int32_t> other;
   for (int i = 0; i < 24; ++i) other.push_back(40 + (i * 13) % 200);
   std::vector<int32_t> want_first, want_other;
   {
     auto reference = load_engine(path.string(), "cuda", {.backend_opts = options + ",expert_adapt=0"});
-    want_first = fresh_gen(*reference, prompt, 12);
-    want_other = fresh_gen(*reference, other, 12);
+    want_first = fresh_gen(*reference, prompt, reply_tokens);
+    want_other = fresh_gen(*reference, other, reply_tokens);
   }
   auto e = load_engine(path.string(), "cuda", {.backend_opts = options, .verbose = 1});
   bool same = true;
   std::string report;
   {
     StderrCapture capture(dir / "prompt_end_swaps.log");
-    for (int k = 0; k < 4; ++k) same = same && fresh_gen(*e, k % 2 ? other : prompt, 12) == (k % 2 ? want_other : want_first);
+    for (int k = 0; k < 4; ++k) {
+      const auto got = fresh_gen(*e, k % 2 ? other : prompt, reply_tokens);
+      same = same && got == (k % 2 ? want_other : want_first);
+    }
     report = capture.finish();
   }
   check(same, "four requests whose prompt ends swap experts within layers: the tokens of a placement that never moves");

@@ -292,12 +292,14 @@ def check_split_tables(url, root):
             row = next(m for m in json.load(response)["models"] if m["file"] == "Split-Q4_K_M-00001-of-00002.gguf")
         assert row["table_size"] == size, (later, row)
     part2.write_bytes(second)
+    first_part = (folder / "Split-Q4_K_M-00001-of-00002.gguf").resolve()
     for part in ("00001", "00002"):
         path = folder / ("Split-Q4_K_M-%s-of-00002.gguf" % part)
         with urlopen(url + "/v1/hub/dir?path=" + quote(str(path)), timeout=5) as response:
             browsed = json.load(response)
-        assert browsed["kind"] == "file" and [m["path"] for m in browsed["models"]] == [
-            str(folder / "Split-Q4_K_M-00001-of-00002.gguf")], (part, browsed)
+        # The server can expand the Windows temporary directory's short path.
+        assert browsed["kind"] == "file" and [Path(m["path"]).resolve() for m in browsed["models"]] == [
+            first_part], (part, browsed)
 
 
 def check_flyx_tiers(url, root, packed, drafter):

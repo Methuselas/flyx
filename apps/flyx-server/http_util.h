@@ -151,6 +151,8 @@ document::Options document_options(Server* s);
 
 // The model a request goes to (*out), or false with 503 answered when the server has none.
 bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool anthropic = false);
+// Check an explicit ID against the scheduler snapshot the request will use.
+bool validate_model(const ojson& body, const ModelHost::Served& served, httplib::Response& res, bool anthropic);
 
 struct AdmittedJob {
   ModelHost::Served served;
@@ -160,7 +162,7 @@ struct AdmittedJob {
   std::shared_ptr<Recording> rec;
 };
 
-// Shared admission pipeline: check serving -> mint id -> submit -> wait_start -> start RequestLog recording.
+// Shared admission pipeline: resolve serving model -> validate ID -> submit -> wait_start -> start recording.
 bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, const char* id_prefix, bool stream,
                const ojson& body, RequestLog::Arrival arrival, bool anthropic, bool set_response_id,
                const std::function<void(httplib::Response&, const JobEvent&)>& on_refused, AdmittedJob* out);

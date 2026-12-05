@@ -26,6 +26,49 @@ TEMPLATE = (
 )
 
 
+def check_model_identity(cl, model=MODEL_NAME):
+    messages = [{"role": "user", "content": "hi"}]
+    chat = {"messages": messages, "max_tokens": 1, "temperature": 0}
+    cases = (
+        ("/v1/chat/completions", chat, False, ("[DONE]",)),
+        ("/v1/completions", {"prompt": "hi", "max_tokens": 1, "temperature": 0}, False, ("[DONE]",)),
+        ("/v1/responses", {"input": "hi", "max_output_tokens": 1, "temperature": 0}, False,
+         ("response.completed", "response.incomplete")),
+        ("/v1/messages", chat, True, ("message_stop",)),
+        ("/v1/messages/count_tokens", {"messages": messages}, True, ()),
+    )
+
+    st, before = cl.get("/v1/telemetry?recent=100")
+    assert st == 200, (st, before)
+    for path, body, anthropic, terminal in cases:
+        for stream in ((False, True) if terminal else (False,)):
+            # A streaming request with a bad ID still returns an ordinary JSON error.
+            st, result = cl.post(path, {**body, "model": "does-not-exist", "stream": stream})
+            assert st == 404, (path, stream, st, result)
+            error = result["error"]
+            if anthropic:
+                assert result["type"] == "error" and error["type"] == "not_found_error", result
+            else:
+                assert error["code"] == "model_not_found" and error["param"] == "model", result
+        for bad in (None, 7, ""):
+            st, result = cl.post(path, {**body, "model": bad})
+            assert st == 400 and result["error"]["type"] == "invalid_request_error", (path, bad, st, result)
+    st, after = cl.get("/v1/telemetry?recent=100")
+    assert st == 200 and after["totals"] == before["totals"] and after["recent"] == before["recent"], (st, after)
+
+    for path, body, _, terminal in cases:
+        for request in (body, {**body, "model": model}):
+            st, result = cl.post(path, request)
+            assert st == 200, (path, st, result)
+            if terminal:
+                assert result["model"] == model, result
+            else:
+                assert result["input_tokens"] > 0, result
+        if terminal:
+            events = list(cl.stream(path, {**body, "model": model, "stream": True}))
+            assert events and any(marker in events[-1] for marker in terminal), (path, events)
+
+
 def check_compat(url):
     cl = Client(url, None)
 
@@ -41,6 +84,7 @@ def check_compat(url):
 
     st, err = cl.get("/v1/models/does-not-exist")
     assert st == 404 and err["error"]["code"] == "model_not_found" and err["error"]["type"] == "invalid_request_error", (st, err)
+    check_model_identity(cl)
 
     # The version the build is of, for a bug report to name (`flyx --version` prints the same).
     st, t = cl.get("/v1/telemetry?recent=0")
@@ -234,6 +278,10 @@ def check_compat(url):
     assert after["recent"] == before["recent"] and after["server"]["started_at"] == before["server"]["started_at"]
     st, err = cl.get(f"/v1/models/{MODEL_NAME}")
     assert st == 404 and err["error"]["code"] == "model_not_found", (st, err)
+    messages = [{"role": "user", "content": "hi"}]
+    for path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
+        st, err = cl.post(path, {"model": MODEL_NAME, "messages": messages, "max_tokens": 1})
+        assert st == 503, (path, st, err)
 
 
 def check_kv_default(url, asset):
