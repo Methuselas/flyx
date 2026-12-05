@@ -33,7 +33,7 @@ QUESTIONS = [
 
 def ask(url, messages, max_tokens):
     """One streamed chat request: (time to first token in s, the reply's text, prompt tokens, reused tokens)."""
-    body = {"model": "m", "messages": messages, "max_tokens": max_tokens, "temperature": 0,
+    body = {"messages": messages, "max_tokens": max_tokens, "temperature": 0,
             "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": False}}
     t0 = time.perf_counter()

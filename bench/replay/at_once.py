@@ -35,7 +35,7 @@ QUESTIONS = [
 
 
 def one(url, question, tokens, out, i):
-    body = {"model": "m", "messages": [{"role": "user", "content": question}], "max_tokens": tokens,
+    body = {"messages": [{"role": "user", "content": question}], "max_tokens": tokens,
             "temperature": 0, "stream": True, "stream_options": {"include_usage": True},
             "chat_template_kwargs": {"enable_thinking": False}}
     first = last = None

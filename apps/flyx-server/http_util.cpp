@@ -927,6 +927,22 @@ bool serving(Server* s, httplib::Response& res, ModelHost::Served* out, bool ant
   return false;
 }
 
+bool validate_model(const ojson& body, const ModelHost::Served& served, httplib::Response& res, bool anthropic) {
+  const auto model = body.find("model");
+  if (model == body.end()) return true;
+  if (!model->is_string() || model->get_ref<const std::string&>().empty()) {
+    if (anthropic) send_anthropic_error(res, 400, "model must be a non-empty string");
+    else send_openai_error(res, 400, "model must be a non-empty string", "invalid_request_error", "model");
+    return false;
+  }
+  const auto& id = model->get_ref<const std::string&>();
+  if (id == served.name) return true;
+  const std::string message = "The model '" + id + "' does not exist";
+  if (anthropic) send_anthropic_error(res, 404, message, "not_found_error");
+  else send_openai_error(res, 404, message, "invalid_request_error", "model", "model_not_found");
+  return false;
+}
+
 namespace {
 thread_local flyx::resources::CoreLedger::Lease g_request_core;
 }  // namespace
@@ -948,6 +964,7 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
     return false;
   }
   if (!serving(s, res, &out->served, anthropic)) return false;
+  if (!validate_model(body, out->served, res, anthropic)) return false;
   const bool images = std::any_of(in.messages.begin(), in.messages.end(), [](const ChatMessage& message) {
     return std::any_of(message.parts.begin(), message.parts.end(), [](const auto& part) {
       return part.kind == interfaces::ContentPart::kImage;
